@@ -1,7 +1,6 @@
 package powerwalk
 
 import (
-	"errors"
 	"os"
 	"path/filepath"
 	"sync"
@@ -39,80 +38,44 @@ func WalkLimit(root string, walkFn filepath.WalkFunc, limit int) error {
 		panic("powerwalk: limit must be greater than zero.")
 	}
 
-	// filesMg is a wait group that waits for all files to
-	// be processed before finishing.
-	var filesWg sync.WaitGroup
-
-	// files is a channel that receives lists of channels
 	files := make(chan *walkArgs)
-	kill := make(chan struct{})
-	errs := make(chan error)
+	done := make(chan struct{})
+	var workers sync.WaitGroup
+	var firstError sync.Once
+	var walkErr error
 
+	workers.Add(limit)
 	for i := 0; i < limit; i++ {
-		go func(i int) {
-			for {
+		go func() {
+			defer workers.Done()
+			for file := range files {
 				select {
-				case file, ok := <-files:
-					if !ok {
-						continue
-					}
-					if err := walkFn(file.path, file.info, file.err); err != nil {
-						errs <- err
-					}
-					filesWg.Done()
-				case <-kill:
+				case <-done:
+					return
+				default:
+				}
+				if err := walkFn(file.path, file.info, file.err); err != nil {
+					firstError.Do(func() {
+						walkErr = err
+						close(done)
+					})
 					return
 				}
 			}
-		}(i)
+		}()
 	}
 
-	var walkErr error
-
-	// check for errors
-	go func() {
+	// Stop dispatching even if all workers have returned an error.
+	filepath.Walk(root, func(p string, info os.FileInfo, err error) error {
 		select {
-		case walkErr = <-errs:
-			close(kill)
-		case <-kill:
-			return
+		case <-done:
+			return walkErr
+		case files <- &walkArgs{path: p, info: info, err: err}:
+			return nil
 		}
-	}()
-
-	// setup a waitgroup and wait for everything to
-	// be done
-	var walkerWg sync.WaitGroup
-	walkerWg.Add(1)
-
-	go func() {
-
-		filepath.Walk(root, func(p string, info os.FileInfo, err error) error {
-			select {
-			case <-kill:
-				close(files)
-				return errors.New("kill received while walking")
-			default:
-				filesWg.Add(1)
-				select {
-				case files <- &walkArgs{path: p, info: info, err: err}:
-				}
-				return nil
-			}
-		})
-
-		// everything is done
-		walkerWg.Done()
-
-	}()
-
-	// wait for all walker calls
-	walkerWg.Wait()
-
-	if walkErr == nil {
-		filesWg.Wait()
-		close(kill)
-	}
-
+	})
+	close(files)
+	workers.Wait()
 	return walkErr
 }
 
