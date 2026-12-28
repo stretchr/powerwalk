@@ -280,3 +280,48 @@ func TestPowerWalkError(t *testing.T) {
 	}
 
 }
+
+func TestWalkLimitConcurrentErrors(t *testing.T) {
+	makeTestFiles(1, 2)
+	defer deleteTestFiles()
+
+	want := errors.New("stop walking")
+	var ready sync.WaitGroup
+	ready.Add(2)
+	done := make(chan error, 1)
+	go func() {
+		done <- WalkLimit(testFiles, func(path string, info os.FileInfo, err error) error {
+			if err != nil || info.IsDir() {
+				return err
+			}
+			ready.Done()
+			ready.Wait()
+			return want
+		}, 2)
+	}()
+
+	select {
+	case err := <-done:
+		if err != want {
+			t.Fatalf("got %v, want %v", err, want)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("WalkLimit blocked after concurrent callback errors")
+	}
+}
+
+func TestWalkLimitSingleError(t *testing.T) {
+	makeTestFiles(1, 1)
+	defer deleteTestFiles()
+
+	want := errors.New("stop walking")
+	err := WalkLimit(testFiles, func(path string, info os.FileInfo, err error) error {
+		if err != nil || info.IsDir() {
+			return err
+		}
+		return want
+	}, 4)
+	if err != want {
+		t.Fatalf("got %v, want %v", err, want)
+	}
+}
